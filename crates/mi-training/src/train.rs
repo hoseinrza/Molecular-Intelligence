@@ -1,10 +1,12 @@
-//! The canonical training loop — batched.
+//! The canonical training loop — batched and model-generic.
 //!
 //! One masked-MSE regression loop, driven by any [`Optimizer`] under any
-//! [`LrSchedule`], over batches assembled from per-sample rows with
-//! `mi_tensor::operations::cat` (the cat keeps every leaf connected to the
-//! autodiff graph). The recipe respects the project's values/mask target
-//! convention:
+//! [`LrSchedule`], over batches assembled by the caller. The loop is
+//! generic over [`Trainable`] models and their batch type
+//! ([`TrainingBatch`] supplies the shared targets and skip metadata), so
+//! the MLP baseline (descriptor rows) and packed-graph models
+//! ([`SchNetBatch`]) train through exactly the same code path. The recipe
+//! respects the project's values/mask target convention:
 //!
 //! ```text
 //! L = Σ (pᵢ − yᵢ)² · mᵢ  /  Σ mᵢ        (summed over the batch)
@@ -12,17 +14,21 @@
 //!
 //! so absent properties contribute nothing. All-masked batches are skipped
 //! (and their samples counted) via the host-side `mask_sum` carried on
-//! each [`RegressionSample`] — no device round-trip is spent deciding.
-//! With uniform masks (every QM9 sample) the batch loss equals the mean of
-//! the per-sample losses; with mixed masks it is the presence-weighted
-//! mean, which is the mathematically consistent generalization.
+//! each batch — no device round-trip is spent deciding. With uniform
+//! masks (every QM9 sample) the batch loss equals the mean of the
+//! per-sample losses; with mixed masks it is the presence-weighted mean,
+//! which is the mathematically consistent generalization.
 //!
-//! `batch_size = 1` reproduces the historical per-sample loop exactly.
+//! For the MLP, [`build_batches`] stacks per-sample rows with
+//! `mi_tensor::operations::cat` (the cat keeps every leaf connected to the
+//! autodiff graph); `batch_size = 1` reproduces the historical per-sample
+//! loop exactly. [`train`] keeps that entry point; [`train_batches`] is
+//! the generic loop underneath.
 
 use crate::error::{TrainingError, TrainingResult};
 use crate::optimizer::Optimizer;
 use crate::schedule::LrSchedule;
-use mi_models::{Mlp, RegressionSample};
+use mi_models::{Mlp, RegressionSample, SchNetBatch, Trainable};
 use mi_tensor::operations::{cat, div, mul, sub};
 use mi_tensor::{Device, Tensor};
 
@@ -109,20 +115,109 @@ pub struct TrainConfig {
     pub batch_size: usize,
 }
 
-/// Trains `model` for `config.epochs` epochs, applying `optimizer` once
-/// per batch at the scheduled learning rate.
+/// The input and target contract every assembled training batch exposes
+/// to the shared loop.
+///
+/// Implemented for the MLP's [`Batch`] (whose forward input is the
+/// stacked descriptor matrix `Tensor<2>`) and for
+/// [`SchNetBatch`](mi_models::SchNetBatch) (which is its own forward
+/// input). The loop is generic over the model's [`Trainable::Batch`]
+/// type: it calls `model.forward(batch.input())` and reads the shared
+/// `[B, target_width]` values/mask pair plus the host-side `mask_sum` /
+/// sample count used to skip all-masked batches without a device
+/// round-trip.
+pub trait TrainingBatch {
+    /// The value [`Trainable::forward`] consumes.
+    type Input;
+
+    /// The forward input of this batch.
+    fn input(&self) -> &Self::Input;
+    /// Target values, shape `[B, target_width]` (absent slots `0.0`).
+    fn values(&self) -> &Tensor<2>;
+    /// Presence mask matching [`TrainingBatch::values`].
+    fn mask(&self) -> &Tensor<2>;
+    /// Host-side total presence weight (`Σm` over the batch).
+    fn mask_sum(&self) -> f32;
+    /// Number of samples (molecules) the batch holds.
+    fn samples(&self) -> usize;
+}
+
+impl TrainingBatch for Batch {
+    type Input = Tensor<2>;
+
+    fn input(&self) -> &Tensor<2> {
+        &self.input
+    }
+
+    fn values(&self) -> &Tensor<2> {
+        &self.values
+    }
+
+    fn mask(&self) -> &Tensor<2> {
+        &self.mask
+    }
+
+    fn mask_sum(&self) -> f32 {
+        self.mask_sum
+    }
+
+    fn samples(&self) -> usize {
+        self.samples
+    }
+}
+
+impl TrainingBatch for SchNetBatch {
+    type Input = SchNetBatch;
+
+    fn input(&self) -> &SchNetBatch {
+        self
+    }
+
+    fn values(&self) -> &Tensor<2> {
+        SchNetBatch::values(self)
+    }
+
+    fn mask(&self) -> &Tensor<2> {
+        SchNetBatch::mask(self)
+    }
+
+    fn mask_sum(&self) -> f32 {
+        SchNetBatch::mask_sum(self)
+    }
+
+    fn samples(&self) -> usize {
+        self.num_molecules()
+    }
+}
+
+/// Trains `model` for `config.epochs` epochs over pre-assembled batches,
+/// applying `optimizer` once per batch at the scheduled learning rate.
+///
+/// This is the model-generic loop: `M` is any [`Trainable`] model and `B`
+/// a [`TrainingBatch`] whose input matches `M::Batch`. A batch whose
+/// presence weight is zero is skipped on the host (its samples are counted
+/// in [`EpochMetrics::skipped_samples`]) before any device work.
 ///
 /// # Errors
 ///
-/// Returns [`TrainingError`] for tensor, model, or schedule failures.
-pub fn train(
-    model: &mut Mlp,
-    samples: &[RegressionSample],
+/// Returns [`TrainingError`] for tensor, model, or schedule failures, and
+/// [`TrainingError::InvalidConfig`] when `batches` is empty.
+pub fn train_batches<M, B>(
+    model: &mut M,
+    batches: &[B],
     optimizer: &mut dyn Optimizer,
     config: &TrainConfig,
     device: &Device,
-) -> TrainingResult<Vec<EpochMetrics>> {
-    let batches = build_batches(samples, config.batch_size)?;
+) -> TrainingResult<Vec<EpochMetrics>>
+where
+    M: Trainable<Batch = B::Input>,
+    B: TrainingBatch,
+{
+    if batches.is_empty() {
+        return Err(TrainingError::InvalidConfig(
+            "cannot train on zero batches".into(),
+        ));
+    }
     let mut history = Vec::with_capacity(config.epochs);
 
     for epoch in 0..config.epochs {
@@ -131,21 +226,22 @@ pub fn train(
         let mut contributing = 0usize;
         let mut skipped_samples = 0usize;
 
-        for batch in &batches {
+        for batch in batches {
             // A batch whose presence weight is zero carries no learnable
             // signal; skip it (counting its samples) on the host, before
             // any device work.
-            if batch.mask_sum == 0.0 {
-                skipped_samples += batch.samples;
+            if batch.mask_sum() == 0.0 {
+                skipped_samples += batch.samples();
                 continue;
             }
 
-            let prediction = model.forward(&batch.input).map_err(TrainingError::from)?;
-            let difference = sub(&prediction, &batch.values).map_err(TrainingError::from)?;
+            let prediction = model.forward(batch.input()).map_err(TrainingError::from)?;
+            let values = batch.values();
+            let mask = batch.mask();
+            let difference = sub(&prediction, values).map_err(TrainingError::from)?;
             let squared = mul(&difference, &difference).map_err(TrainingError::from)?;
-            let masked = mul(&squared, &batch.mask).map_err(TrainingError::from)?;
-            let denominator =
-                mi_tensor::operations::sum_all(&batch.mask).map_err(TrainingError::from)?;
+            let masked = mul(&squared, mask).map_err(TrainingError::from)?;
+            let denominator = mi_tensor::operations::sum_all(mask).map_err(TrainingError::from)?;
             let loss = div(&mi_tensor::operations::sum_all(&masked)?, &denominator)
                 .map_err(TrainingError::from)?;
             let gradients = loss.backward().map_err(TrainingError::from)?;
@@ -153,8 +249,8 @@ pub fn train(
             // The batch loss is already a mean over its presence-weighted
             // elements; weight it by the batch sample count so the epoch
             // mean keeps the per-sample semantics.
-            total_loss += f64::from(loss.item()?) * batch.samples as f64;
-            contributing += batch.samples;
+            total_loss += f64::from(loss.item()?) * batch.samples() as f64;
+            contributing += batch.samples();
         }
 
         let mean_loss = if contributing > 0 {
@@ -169,6 +265,26 @@ pub fn train(
         });
     }
     Ok(history)
+}
+
+/// Trains the MLP baseline over per-sample descriptor rows.
+///
+/// The rows are assembled into `[B, input_dim]` batches by
+/// [`build_batches`] and handed to [`train_batches`]; the behavior is
+/// identical to the historical per-sample loop for `batch_size = 1`.
+///
+/// # Errors
+///
+/// Returns [`TrainingError`] for tensor, model, or schedule failures.
+pub fn train(
+    model: &mut Mlp,
+    samples: &[RegressionSample],
+    optimizer: &mut dyn Optimizer,
+    config: &TrainConfig,
+    device: &Device,
+) -> TrainingResult<Vec<EpochMetrics>> {
+    let batches = build_batches(samples, config.batch_size)?;
+    train_batches(model, &batches, optimizer, config, device)
 }
 
 #[cfg(test)]

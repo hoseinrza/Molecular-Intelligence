@@ -24,6 +24,52 @@ pub fn mean_all<const D: usize>(x: &Tensor<D>) -> TensorResult<Tensor<1>> {
     Ok(Tensor { inner, shape })
 }
 
+/// Sum along one axis, keeping the rank: the reduced axis becomes size 1.
+///
+/// Differentiable: the backward pass broadcasts the incoming gradient
+/// over the reduced axis.
+///
+/// # Errors
+///
+/// Returns [`TensorError::InvalidShape`] when `dim` is outside the rank.
+pub fn sum_dim<const D: usize>(x: &Tensor<D>, dim: usize) -> TensorResult<Tensor<D>> {
+    if dim >= D {
+        return Err(TensorError::InvalidShape(format!(
+            "sum_dim dim {dim} is outside rank {D}"
+        )));
+    }
+    let mut dims = x.shape().dims().to_vec();
+    dims[dim] = 1;
+    let inner = x.inner.clone().sum_dim(dim);
+    Ok(Tensor {
+        inner,
+        shape: TensorShape::new(dims)?,
+    })
+}
+
+/// Mean along one axis, keeping the rank: the reduced axis becomes size 1.
+///
+/// Differentiable: the backward pass broadcasts `1 / size` times the
+/// incoming gradient over the reduced axis.
+///
+/// # Errors
+///
+/// Returns [`TensorError::InvalidShape`] when `dim` is outside the rank.
+pub fn mean_dim<const D: usize>(x: &Tensor<D>, dim: usize) -> TensorResult<Tensor<D>> {
+    if dim >= D {
+        return Err(TensorError::InvalidShape(format!(
+            "mean_dim dim {dim} is outside rank {D}"
+        )));
+    }
+    let mut dims = x.shape().dims().to_vec();
+    dims[dim] = 1;
+    let inner = x.inner.clone().mean_dim(dim);
+    Ok(Tensor {
+        inner,
+        shape: TensorShape::new(dims)?,
+    })
+}
+
 /// Sum of all elements, as a host scalar (evaluation utility).
 pub fn sum<const D: usize>(x: &Tensor<D>) -> TensorResult<f32> {
     x.inner

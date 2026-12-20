@@ -1,30 +1,33 @@
 //! Training infrastructure for Molecular Intelligence.
 //!
-//! This crate is the optimization layer: it drives [`mi_models::Mlp`]
-//! models through the canonical masked-MSE training loop with pluggable
+//! This crate is the optimization layer: it drives [`Trainable`] models
+//! through the canonical masked-MSE training loop with pluggable
 //! optimizers ([`Sgd`] with momentum, [`Adam`]), learning-rate schedules
 //! ([`LrSchedule`]), and configurable batching.
 //!
 //! # The update contract
 //!
-//! Models expose [`Mlp::update_with`]: the model owns its parameters and
-//! renews each updated parameter as a fresh autodiff leaf after every
-//! step (Burn consumes the recorded graph at `backward`, so reusing it
-//! would panic). Optimizer state lives **on the device** and every update
-//! is composed from graph-preserving `mi-tensor` operations — the update
-//! itself is explicitly non-differentiable, while forward, loss, and
-//! backward stay inside Burn's autodiff, and no host round-trip happens
-//! anywhere in the step. No project-owned autograd engine exists or is
-//! needed.
+//! Models expose [`ParameterUpdate::update_with`](mi_models::ParameterUpdate::update_with):
+//! the model owns its parameters and renews each updated parameter as a
+//! fresh autodiff leaf after every step (Burn consumes the recorded graph
+//! at `backward`, so reusing it would panic). Optimizer state lives **on
+//! the device** and every update is composed from graph-preserving
+//! `mi-tensor` operations — the update itself is explicitly
+//! non-differentiable, while forward, loss, and backward stay inside
+//! Burn's autodiff, and no host round-trip happens anywhere in the step.
+//! No project-owned autograd engine exists or is needed.
 //!
-//! # Batching
+//! # Model-generic loop
 //!
-//! Per-sample rows are stacked into `[B, width]` batches with
-//! `mi_tensor::operations::cat`, which keeps every sample's leaf connected
-//! to the autodiff graph; `batch_size = 1` reproduces the historical
-//! per-sample loop exactly. Skip decisions for all-masked batches use the
-//! host-side `mask_sum` carried on each sample — no device work is spent
-//! deciding.
+//! [`train_batches`] runs the loop over any `Trainable` model and its
+//! [`TrainingBatch`] type: [`Mlp`](mi_models::Mlp) consumes descriptor
+//! batches (`Tensor<2>`, assembled by [`build_batches`]) and
+//! [`SchNetBatch`](mi_models::SchNetBatch) consumes packed molecular
+//! graphs. [`train`] keeps the MLP entry point over
+//! [`RegressionSample`](mi_models::RegressionSample) rows; `batch_size = 1`
+//! reproduces the historical per-sample loop exactly. Skip decisions for
+//! all-masked batches use the host-side `mask_sum` carried on each batch —
+//! no device work is spent deciding.
 //!
 //! ```
 //! use mi_models::{Mlp, MlpConfig, RegressionSample};
@@ -74,4 +77,6 @@ pub mod train;
 pub use error::{TrainingError, TrainingResult};
 pub use optimizer::{Adam, Optimizer, Sgd};
 pub use schedule::LrSchedule;
-pub use train::{Batch, EpochMetrics, TrainConfig, build_batches, train};
+pub use train::{
+    Batch, EpochMetrics, TrainConfig, TrainingBatch, build_batches, train, train_batches,
+};

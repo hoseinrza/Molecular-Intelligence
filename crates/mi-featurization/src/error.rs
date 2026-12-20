@@ -25,6 +25,8 @@ pub enum FeaturizationError {
     /// A standardization input is unusable (empty data, inconsistent
     /// widths, or an out-of-range column).
     InvalidScalerInput(String),
+    /// A cutoff radius is unusable (not finite or not positive).
+    InvalidCutoff(f64),
 }
 
 impl fmt::Display for FeaturizationError {
@@ -37,6 +39,9 @@ impl fmt::Display for FeaturizationError {
                 "atom {atom_index} has no position, which geometry features require"
             ),
             Self::InvalidScalerInput(reason) => write!(f, "invalid scaler input: {reason}"),
+            Self::InvalidCutoff(cutoff) => {
+                write!(f, "cutoff radius must be finite and positive, got {cutoff}")
+            }
         }
     }
 }
@@ -46,7 +51,9 @@ impl std::error::Error for FeaturizationError {
         match self {
             Self::Graph(source) => Some(source),
             Self::Tensor(source) => Some(source),
-            Self::MissingPosition { .. } | Self::InvalidScalerInput(_) => None,
+            Self::MissingPosition { .. } | Self::InvalidScalerInput(_) | Self::InvalidCutoff(_) => {
+                None
+            }
         }
     }
 }

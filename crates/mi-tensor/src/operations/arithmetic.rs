@@ -90,6 +90,71 @@ pub fn mul_scalar<const D: usize>(tensor: &Tensor<D>, scalar: f32) -> TensorResu
     })
 }
 
+/// Broadcasts and adds two same-rank tensors: each axis must be equal or
+/// one side must be a singleton stretched to the other size.
+///
+/// Unlike [`add`], which is strict about equal shapes, this is the
+/// broadcast-capable variant (e.g. `[E, 1] + [E, R] → [E, R]`). The
+/// backward pass sums the gradient over any stretched axis, so a
+/// broadcast operand receives the accumulated gradient of every element
+/// it contributed to.
+///
+/// # Errors
+///
+/// Returns [`TensorError::ShapeMismatch`] when an axis can be neither
+/// matched nor stretched.
+pub fn broadcast_add<const D: usize>(a: &Tensor<D>, b: &Tensor<D>) -> TensorResult<Tensor<D>> {
+    broadcast_binary(a, b, |x, y| x + y)
+}
+
+/// Broadcast subtraction; see [`broadcast_add`] for the shape rules.
+pub fn broadcast_sub<const D: usize>(a: &Tensor<D>, b: &Tensor<D>) -> TensorResult<Tensor<D>> {
+    broadcast_binary(a, b, |x, y| x - y)
+}
+
+/// Broadcast multiplication; see [`broadcast_add`] for the shape rules.
+pub fn broadcast_mul<const D: usize>(a: &Tensor<D>, b: &Tensor<D>) -> TensorResult<Tensor<D>> {
+    broadcast_binary(a, b, |x, y| x * y)
+}
+
+/// Broadcast division; see [`broadcast_add`] for the shape rules.
+pub fn broadcast_div<const D: usize>(a: &Tensor<D>, b: &Tensor<D>) -> TensorResult<Tensor<D>> {
+    broadcast_binary(a, b, |x, y| x / y)
+}
+
+fn broadcast_binary<const D: usize>(
+    a: &Tensor<D>,
+    b: &Tensor<D>,
+    f: impl FnOnce(BurnTensor<D>, BurnTensor<D>) -> BurnTensor<D>,
+) -> TensorResult<Tensor<D>> {
+    let dims = broadcast_dims(a.shape().dims(), b.shape().dims())?;
+    let inner = f(a.inner.clone(), b.inner.clone());
+    Ok(Tensor {
+        inner,
+        shape: crate::TensorShape::new(dims)?,
+    })
+}
+
+fn broadcast_dims(left: &[usize], right: &[usize]) -> TensorResult<Vec<usize>> {
+    left.iter()
+        .zip(right)
+        .map(|(&l, &r)| {
+            if l == r {
+                Ok(l)
+            } else if l == 1 {
+                Ok(r)
+            } else if r == 1 {
+                Ok(l)
+            } else {
+                Err(TensorError::ShapeMismatch {
+                    left: left.to_vec(),
+                    right: right.to_vec(),
+                })
+            }
+        })
+        .collect()
+}
+
 fn binary<const D: usize>(
     a: &Tensor<D>,
     b: &Tensor<D>,

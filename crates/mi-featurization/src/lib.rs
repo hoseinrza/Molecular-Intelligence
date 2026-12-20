@@ -78,6 +78,7 @@ pub mod error;
 pub mod geometry;
 pub mod graph;
 pub mod scaler;
+pub mod schnet;
 pub mod targets;
 
 pub use descriptor::{DESCRIPTOR_WIDTH, descriptor_vector};
@@ -85,4 +86,5 @@ pub use error::{FeaturizationError, FeaturizationResult};
 pub use geometry::{bond_distances, distance_matrix};
 pub use graph::{GraphTensors, featurize_graph, featurize_molecule};
 pub use scaler::{ColumnScalers, StandardScaler};
+pub use schnet::{CutoffGraph, PackedGraph, cutoff_graph, pack_graphs};
 pub use targets::Targets;

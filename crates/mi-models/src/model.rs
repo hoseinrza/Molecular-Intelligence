@@ -2,9 +2,8 @@
 //!
 //! A fully connected network over `mi-tensor` tensors: Glorot-uniform
 //! deterministic initialization, ReLU hidden activations, linear output.
-//! Training runs **one sample at a time** (batch size 1) — a documented
-//! Phase 7 constraint that keeps every operation same-shaped, since the
-//! tensor layer deliberately implements no broadcasting yet.
+//! The forward pass consumes assembled `[B, input_dim]` descriptor batches
+//! (`batch_size = 1` reproduces the historical per-sample loop).
 //!
 //! # The parameter lifecycle
 //!
@@ -16,6 +15,8 @@
 //! steps independent. Fresh leaves are also why no `retain_graph` exists.
 
 use crate::error::{ModelError, ModelResult};
+use crate::init::SplitMix64;
+use crate::traits::{ParameterUpdate, Trainable};
 use mi_tensor::operations::{add_bias, matmul, relu};
 use mi_tensor::{Device, Gradients, Tensor, TensorShape};
 
@@ -112,11 +113,7 @@ impl Mlp {
         for layer in 0..widths.len() - 1 {
             let (fan_in, fan_out) = (widths[layer], widths[layer + 1]);
             // Glorot uniform: U(−b, b) with b = √(6 / (fan_in + fan_out)).
-            let bound = (6.0 / (fan_in + fan_out) as f64).sqrt() as f32;
-            let weight: Vec<f32> = (0..fan_in * fan_out)
-                .map(|_| rng.uniform_signed(bound))
-                .collect();
-            values.push(weight);
+            values.push(rng.glorot_uniform(fan_in, fan_out));
             values.push(vec![0.0; fan_out]);
         }
         Self::build(config, values, device, true)
@@ -287,27 +284,36 @@ impl Mlp {
     }
 }
 
-/// SplitMix64: the deterministic initialization generator, pinned by
-/// tests so a given seed always produces the same initial parameters.
-struct SplitMix64(u64);
+/// `Mlp` is the reference implementor of the shared model contracts:
+/// [`ParameterUpdate`] drives the leaf-renewal update hook, and
+/// [`Trainable`] with `Batch = Tensor<2>` lets the generic training loop
+/// drive it exactly as before.
+impl ParameterUpdate for Mlp {
+    fn update_with(
+        &mut self,
+        gradients: &Gradients,
+        updater: &mut dyn FnMut(
+            usize,
+            &Tensor<2>,
+            &Tensor<2>,
+        ) -> mi_tensor::TensorResult<Tensor<2>>,
+    ) -> ModelResult<()> {
+        Mlp::update_with(self, gradients, |index, parameter, gradient| {
+            updater(index, parameter, gradient)
+        })
+    }
+}
 
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed)
+impl Trainable for Mlp {
+    /// The MLP consumes one assembled descriptor batch `[B, input_dim]`.
+    type Batch = Tensor<2>;
+
+    fn forward(&self, batch: &Self::Batch) -> ModelResult<Tensor<2>> {
+        Mlp::forward(self, batch)
     }
 
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// A uniform value in `[−bound, bound]` with 24-bit resolution.
-    fn uniform_signed(&mut self, bound: f32) -> f32 {
-        let unit = (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32;
-        (unit * 2.0 - 1.0) * bound
+    fn parameter_values(&self) -> ModelResult<Vec<Vec<f32>>> {
+        Mlp::parameter_values(self)
     }
 }
 

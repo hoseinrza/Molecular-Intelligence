@@ -83,6 +83,15 @@ impl<const D: usize> Tensor<D> {
         &self.shape
     }
 
+    /// The device this tensor lives on.
+    ///
+    /// Useful for allocating companion tensors (for example a zero
+    /// accumulator for a scatter-add) on the same device without any host
+    /// round-trip.
+    pub fn device(&self) -> burn::tensor::Device {
+        self.inner.device()
+    }
+
     /// Rank.
     pub const fn rank(&self) -> usize {
         D

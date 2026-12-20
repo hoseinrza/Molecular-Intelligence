@@ -37,3 +37,25 @@ pub fn gelu<const D: usize>(x: &Tensor<D>) -> Tensor<D> {
         shape: x.shape.clone(),
     }
 }
+
+/// Softplus: `ln(1 + e^x)` with Burn's numerically stable linear branch
+/// above the default threshold.
+pub fn softplus<const D: usize>(x: &Tensor<D>) -> Tensor<D> {
+    Tensor {
+        inner: activation::softplus(x.inner.clone(), 1.0),
+        shape: x.shape.clone(),
+    }
+}
+
+/// Shifted softplus: `ln(0.5·e^x + 0.5) = softplus(x) − ln 2`.
+///
+/// The smooth activation of the SchNet interaction blocks and filter
+/// networks. Evaluated as `softplus(x) − ln 2` so the stable branch of
+/// [`softplus`] carries over.
+pub fn shifted_softplus<const D: usize>(x: &Tensor<D>) -> Tensor<D> {
+    let inner = activation::softplus(x.inner.clone(), 1.0) - std::f32::consts::LN_2;
+    Tensor {
+        inner,
+        shape: x.shape.clone(),
+    }
+}

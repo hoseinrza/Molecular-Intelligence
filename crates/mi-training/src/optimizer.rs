@@ -6,15 +6,20 @@
 //! `add_scalar`. There are no host round-trips in the update path: the
 //! update itself is explicitly non-differentiable (the model detaches and
 //! renews each updated parameter as a fresh autodiff leaf through
-//! [`Mlp::update_with`]), while forward, loss, and backward stay inside
-//! Burn's autodiff. No project-owned autograd engine exists or is planned.
+//! [`ParameterUpdate::update_with`]), while forward, loss, and backward
+//! stay inside Burn's autodiff. No project-owned autograd engine exists or
+//! is planned.
 //!
 //! State is keyed by the stable parameter index the model hands to
-//! [`Mlp::update_with`] — weight then bias per layer, matching
-//! [`Mlp::parameter_values`].
+//! [`ParameterUpdate::update_with`] — for the MLP, weight then bias per
+//! layer, matching [`Mlp::parameter_values`].
+//!
+//! The trait is object-safe (`Box<dyn Optimizer>`): `step` accepts
+//! `&mut dyn ParameterUpdate`, so the same optimizer drives the MLP and
+//! any packed-graph model whose parameters are rank-two tensors.
 
 use crate::error::{TrainingError, TrainingResult};
-use mi_models::Mlp;
+use mi_models::ParameterUpdate;
 use mi_tensor::operations::{add, add_scalar, div, mul, mul_scalar, sqrt, sub};
 use mi_tensor::{Device, Gradients, Tensor};
 
@@ -28,7 +33,7 @@ pub trait Optimizer {
     /// Returns [`TrainingError`] for tensor or update failures.
     fn step(
         &mut self,
-        model: &mut Mlp,
+        model: &mut dyn ParameterUpdate,
         gradients: &Gradients,
         lr: f32,
         device: &Device,
@@ -78,7 +83,7 @@ impl Sgd {
 impl Optimizer for Sgd {
     fn step(
         &mut self,
-        model: &mut Mlp,
+        model: &mut dyn ParameterUpdate,
         gradients: &Gradients,
         lr: f32,
         device: &Device,
@@ -88,7 +93,7 @@ impl Optimizer for Sgd {
         model
             .update_with(
                 gradients,
-                |index: usize, parameter: &Tensor<2>, gradient: &Tensor<2>| {
+                &mut |index: usize, parameter: &Tensor<2>, gradient: &Tensor<2>| {
                     if index >= velocities.len() {
                         velocities
                             .resize(index + 1, Tensor::zeros(parameter.shape().clone(), device)?);
@@ -188,7 +193,7 @@ impl Default for Adam {
 impl Optimizer for Adam {
     fn step(
         &mut self,
-        model: &mut Mlp,
+        model: &mut dyn ParameterUpdate,
         gradients: &Gradients,
         lr: f32,
         device: &Device,
@@ -203,7 +208,7 @@ impl Optimizer for Adam {
         model
             .update_with(
                 gradients,
-                |index: usize, parameter: &Tensor<2>, gradient: &Tensor<2>| {
+                &mut |index: usize, parameter: &Tensor<2>, gradient: &Tensor<2>| {
                     if index >= first.len() {
                         first.resize(index + 1, Tensor::zeros(parameter.shape().clone(), device)?);
                         second.resize(index + 1, Tensor::zeros(parameter.shape().clone(), device)?);
